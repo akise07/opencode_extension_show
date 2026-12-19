@@ -1,0 +1,802 @@
+/**
+ * 面板 UI：用 @openchamber/sdk/ui 搭出「OpenCode 插件」视图。
+ * 通过 AppHost 注入 host 能力，便于在 dev/preview.ts 中用 mock host 做界面预览。
+ */
+import type { HostReadyContext } from '@openchamber/sdk';
+import {
+  applyHostReady,
+  mountBanner,
+  mountButton,
+  mountEmpty,
+  mountList,
+  mountSearchField,
+  mountSeparator,
+  mountSpinner,
+  mountTabs,
+  type BannerProps,
+  type ButtonHandle,
+  type ListItem,
+  type SearchFieldHandle,
+  type TabsHandle,
+  type TabsProps,
+  type Tone,
+} from '@openchamber/sdk/ui';
+import {
+  clipPreview,
+  describeError,
+  discoverPlugins,
+  formatBytes,
+  isExactNpmVersion,
+  redactOptions,
+  type EntryKind,
+  type FsBridge,
+  type Origin,
+  type PluginItem,
+  type ScanResult,
+} from './core';
+
+/** 面板实际用到的 host 能力（HostClient 结构兼容）。 */
+export interface AppHost {
+  onReady(listener: (context: HostReadyContext) => void): () => void;
+  readFile(path: string): Promise<{ content: string }>;
+  listDir(path: string): Promise<{ entries: { name: string; kind: 'file' | 'directory' | 'other' }[] }>;
+  stat(path: string): Promise<{ kind: 'file' | 'directory' | 'other' | 'missing'; size: number; mtime: number }>;
+  writeClipboard(text: string): Promise<void>;
+  compose(request: { text: string; mode?: 'append' | 'replace' }): Promise<void>;
+  toast(request: { kind: 'info' | 'success' | 'error'; message: string }): Promise<void>;
+}
+
+type TabId = 'all' | 'global' | 'project';
+
+interface PreviewState {
+  key: string;
+  status: 'loading' | 'ready' | 'error';
+  text?: string;
+  truncated?: boolean;
+  lineCount?: number;
+  message?: string;
+}
+
+interface State {
+  directory: string | null;
+  tab: TabId;
+  query: string;
+  loading: boolean;
+  result: ScanResult | null;
+  scannedAt: number | null;
+  error: string | null;
+  selectedKey: string | null;
+  preview: PreviewState | null;
+}
+
+const KIND_LABEL: Record<EntryKind, string> = {
+  npm: 'npm 包',
+  local: '本地路径',
+  git: 'Git / URL',
+  control: '开关规则',
+  'dir-file': '插件文件',
+  'dir-package': '插件包',
+  unknown: '未识别条目',
+};
+
+const KIND_HINT: Record<EntryKind, string> = {
+  npm: '在 opencode.json(c) 的 plugins 字段中声明的 npm 包。OpenCode 启动时会把它们安装到 ~/.cache/opencode/node_modules。',
+  local: '配置里直接指向的本地插件目录或文件。',
+  git: '以 Git 仓库或 URL 形式声明的插件。',
+  control: 'plugins 数组里的启用 / 禁用规则（-id、* 或前缀通配），用于开关其它插件，本身不是插件。',
+  'dir-file': '放在插件目录中的单文件插件，OpenCode 启动时自动加载。',
+  'dir-package': '放在 plugins/ 目录中的插件包（含 package.json 或 index / server 入口），自动加载。',
+  unknown: '无法识别的插件声明，OpenCode 可能会忽略它。',
+};
+
+const LEADING: Record<EntryKind, string> = {
+  npm: 'npm',
+  local: '路径',
+  git: 'git',
+  control: '规则',
+  'dir-file': 'TS',
+  'dir-package': '包',
+  unknown: '?',
+};
+
+function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, text?: string): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function fileName(path: string | undefined): string {
+  if (!path) return '';
+  const trimmed = path.replace(/[\\/]+$/, '');
+  const idx = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  return idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
+}
+
+function displayPath(path: string): string {
+  const prefix = '~/.config/opencode/';
+  return path.startsWith(prefix) ? path.slice(prefix.length) : path;
+}
+
+function projectName(directory: string | null): string {
+  return fileName(directory ?? '') || '当前项目';
+}
+
+function originLabel(origin: Origin): string {
+  return origin === 'global' ? '全局' : '当前项目';
+}
+
+function leadingOf(item: PluginItem): string {
+  if (item.kind === 'dir-file') {
+    const ext = fileName(item.name).split('.').pop();
+    return ext ? ext.toUpperCase() : LEADING[item.kind];
+  }
+  return LEADING[item.kind];
+}
+
+function badgeOf(item: PluginItem): { label: string; tone: Tone } {
+  if (item.kind === 'control') {
+    return item.control?.enable
+      ? { label: '启用规则', tone: 'info' }
+      : { label: '禁用规则', tone: 'warning' };
+  }
+  if (!item.enabled) return { label: '已禁用', tone: 'neutral' };
+  return { label: '已启用', tone: 'success' };
+}
+
+function versionOf(item: PluginItem): string | undefined {
+  if (item.kind === 'control') return undefined;
+  if (item.version) return `v${item.version}`;
+  return undefined;
+}
+
+function metaOf(item: PluginItem): string | undefined {
+  if (item.kind === 'control') return undefined;
+  const version = versionOf(item);
+  if (version) return version;
+  if (item.kind === 'dir-file' || item.kind === 'dir-package') return formatBytes(item.size);
+  return undefined;
+}
+
+function subtitleOf(item: PluginItem): string {
+  if (item.kind === 'control') {
+    const target = item.control?.target ?? '';
+    const action = item.control?.enable ? '启用' : '禁用';
+    const scope = target === '*' ? '全部插件' : `匹配 ${target} 的插件`;
+    return `${fileName(item.configFile)} · ${action}${scope}`;
+  }
+  if (item.source === 'config') {
+    const file = fileName(item.configFile);
+    if (item.kind === 'npm') {
+      const tail = item.packageName && item.packageName !== item.name ? ` · ${item.packageName}` : '';
+      return `${file} · npm 包${tail}`;
+    }
+    if (item.kind === 'local' && item.path) {
+      return `${file} · ${item.path}`;
+    }
+    return `${file} · ${KIND_LABEL[item.kind]}`;
+  }
+  const where = displayPath(item.path ?? item.name);
+  const legacy = item.legacy ? ' · 旧版 V1 目录' : ' · 自动发现';
+  return `${where}${legacy}`;
+}
+
+function toListItem(item: PluginItem): ListItem {
+  return {
+    id: item.key,
+    leading: leadingOf(item),
+    title: item.name,
+    subtitle: subtitleOf(item),
+    meta: metaOf(item),
+    badge: badgeOf(item),
+  };
+}
+
+function summaryText(item: PluginItem): string {
+  const lines: string[] = [`OpenCode 插件：${item.name}`];
+  if (item.kind === 'control') {
+    const target = item.control?.target ?? '';
+    lines.push(`类型：开关规则（${item.control?.enable ? '启用' : '禁用'} ${target === '*' ? '全部插件' : target}）`);
+    lines.push(`声明：${item.spec ?? ''}`);
+    if (item.configFile) lines.push(`来源：${item.configFile}`);
+    return lines.join('\n');
+  }
+  if (item.spec && item.spec !== item.name) lines.push(`声明：${item.spec}`);
+  lines.push(`类型：${KIND_LABEL[item.kind]}`);
+  const from = item.source === 'config' ? item.configFile ?? '' : '目录自动发现';
+  lines.push(`来源：${originLabel(item.origin)} · ${from}`);
+  if (item.packageName && item.packageName !== item.name) lines.push(`包名：${item.packageName}`);
+  if (item.path) lines.push(`路径：${item.path}`);
+  if (item.entryHint) lines.push(`入口：${item.entryHint}`);
+  if (item.version) {
+    const cached = item.kind === 'npm' ? (item.cached ? '（已缓存）' : '（未在缓存中找到）') : '';
+    lines.push(`版本：${item.version}${cached}`);
+  }
+  if (item.description) lines.push(`描述：${item.description}`);
+  lines.push(`状态：${item.enabled ? '已启用' : '已禁用'}${item.rule ? `（规则 ${item.rule}）` : ''}`);
+  return lines.join('\n');
+}
+
+function askPrompt(item: PluginItem): string {
+  const parts: string[] = [`请帮我分析这个 OpenCode 插件：${item.name}`];
+  if (item.spec && item.spec !== item.name) parts.push(`（声明：${item.spec}）`);
+  parts.push(`，来源：${originLabel(item.origin)} · ${item.source === 'config' ? item.configFile ?? '' : '目录自动发现'}`);
+  if (item.path) parts.push(`，路径：${item.path}`);
+  parts.push('。它做了什么？注册了哪些工具或钩子？');
+  return parts.join('');
+}
+
+function formatTime(mtime: number | undefined): string | undefined {
+  if (!mtime || !Number.isFinite(mtime)) return undefined;
+  const ms = mtime < 1e12 ? mtime * 1000 : mtime;
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) return undefined;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function formatClock(ts: number): string {
+  const date = new Date(ts);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+function makePill(label: string, tone: Tone): HTMLElement {
+  const node = el('span', 'ocp-pill', label);
+  node.dataset.tone = tone;
+  return node;
+}
+
+export function mountApp(host: AppHost, root: HTMLElement): void {
+  const state: State = {
+    directory: null,
+    tab: 'all',
+    query: '',
+    loading: false,
+    result: null,
+    scannedAt: null,
+    error: null,
+    selectedKey: null,
+    preview: null,
+  };
+
+  const fs: FsBridge = {
+    readFile: (path) => host.readFile(path),
+    listDir: (path) => host.listDir(path),
+    stat: (path) => host.stat(path),
+  };
+
+  let mounted = false;
+  let lastDirectory: string | null | undefined = undefined;
+  let scanGeneration = 0;
+
+  let subtitleEl!: HTMLElement;
+  let footerEl!: HTMLElement;
+  let refreshButton!: ButtonHandle;
+  let tabs!: TabsHandle;
+  let search!: SearchFieldHandle;
+  let bannerSlot!: HTMLElement;
+  let contentSlot!: HTMLElement;
+  const disposers: Array<() => void> = [];
+
+  const addDisposer = (dispose: () => void) => {
+    disposers.push(dispose);
+  };
+
+  const resetDynamic = () => {
+    for (const dispose of disposers.splice(0)) {
+      try {
+        dispose();
+      } catch {
+        // 忽略卸载时的异常
+      }
+    }
+    bannerSlot.replaceChildren();
+    contentSlot.replaceChildren();
+  };
+
+  const tabItems = (): TabsProps['items'] => [
+    { id: 'all', label: '全部', count: state.result?.counts.total },
+    { id: 'global', label: '全局', count: state.result?.counts.global },
+    { id: 'project', label: '项目', count: state.result?.counts.project },
+  ];
+
+  const updateChrome = () => {
+    const result = state.result;
+    if (state.loading && !result) {
+      subtitleEl.textContent = '正在读取 OpenCode 配置…';
+    } else if (result) {
+      const { counts } = result;
+      const parts = [`${counts.total} 个插件`];
+      if (counts.disabled > 0) parts.push(`已禁用 ${counts.disabled}`);
+      if (counts.controls > 0) parts.push(`${counts.controls} 条开关规则`);
+      subtitleEl.textContent = parts.join(' · ');
+    } else {
+      subtitleEl.textContent = '读取 opencode.json(c) 与 plugins 目录';
+    }
+    if (mounted) tabs.update({ items: tabItems(), activeId: state.tab });
+    footerEl.textContent = state.scannedAt
+      ? `只读视图 · 不会修改配置 · 最近读取 ${formatClock(state.scannedAt)}`
+      : '只读视图 · 不会修改 OpenCode 配置';
+  };
+
+  const renderBanners = () => {
+    const addBanner = (props: BannerProps) => {
+      const slot = el('div', 'ocp-banner');
+      bannerSlot.appendChild(slot);
+      addDisposer(mountBanner(slot, props).dispose);
+    };
+    if (state.error) {
+      addBanner({ tone: 'error', title: '读取失败', body: state.error });
+    }
+    const problems = state.result?.problems ?? [];
+    const errors = problems.filter((p) => p.level === 'error');
+    const warnings = problems.filter((p) => p.level !== 'error');
+    const describe = (list: typeof problems) => {
+      const lines = list.slice(0, 3).map((p) => `${displayPath(p.file)}：${p.message}`);
+      if (list.length > 3) lines.push(`…等共 ${list.length} 处`);
+      return lines.join('\n');
+    };
+    if (errors.length > 0) {
+      addBanner({ tone: 'error', title: `${errors.length} 个路径无法访问`, body: describe(errors) });
+    }
+    if (warnings.length > 0) {
+      addBanner({ tone: 'warning', title: `有 ${warnings.length} 处未能解析`, body: describe(warnings) });
+    }
+    if (!state.directory && !state.error) {
+      addBanner({
+        tone: 'info',
+        title: '未打开项目',
+        body: '当前只显示全局插件（~/.config/opencode）。打开一个项目后，可同时查看项目级配置与 .opencode/plugins。',
+      });
+    }
+  };
+
+  const addEmpty = (props: Parameters<typeof mountEmpty>[1]) => {
+    const slot = el('div', 'ocp-empty');
+    contentSlot.appendChild(slot);
+    addDisposer(mountEmpty(slot, props).dispose);
+  };
+
+  const loadPreview = async (item: PluginItem) => {
+    const entryPath = item.entryPath;
+    if (!item.previewable || !entryPath) return;
+    if (state.selectedKey !== item.key) return;
+    state.preview = { key: item.key, status: 'loading' };
+    renderDynamic();
+    try {
+      const { content } = await host.readFile(entryPath);
+      if (state.selectedKey !== item.key) return;
+      const clipped = clipPreview(content, 80, 8000);
+      state.preview = {
+        key: item.key,
+        status: 'ready',
+        text: clipped.text,
+        truncated: clipped.truncated,
+        lineCount: content.split(/\r?\n/).length,
+      };
+    } catch (error) {
+      if (state.selectedKey !== item.key) return;
+      state.preview = { key: item.key, status: 'error', message: describeError(error) };
+    }
+    if (state.selectedKey === item.key) renderDynamic();
+  };
+
+  const openDetail = (key: string) => {
+    const item = state.result?.items.find((entry) => entry.key === key);
+    if (!item) return;
+    state.selectedKey = key;
+    state.preview = null;
+    contentSlot.scrollTop = 0;
+    renderDynamic();
+    if (item.previewable && item.entryPath) void loadPreview(item);
+  };
+
+  const closeDetail = () => {
+    state.selectedKey = null;
+    state.preview = null;
+    contentSlot.scrollTop = 0;
+    renderDynamic();
+  };
+
+  const copyInfo = async (item: PluginItem) => {
+    try {
+      await host.writeClipboard(summaryText(item));
+      await host.toast({ kind: 'success', message: '已复制插件信息' });
+    } catch (error) {
+      await host.toast({ kind: 'error', message: `复制失败：${describeError(error)}` });
+    }
+  };
+
+  const askInChat = async (item: PluginItem) => {
+    try {
+      await host.compose({ text: askPrompt(item) });
+      await host.toast({ kind: 'success', message: '已填入对话框，可直接发送' });
+    } catch (error) {
+      await host.toast({ kind: 'error', message: `无法写入对话框：${describeError(error)}` });
+    }
+  };
+
+  const detailRows = (item: PluginItem): Array<{ label: string; value: string; mono?: boolean; block?: boolean }> => {
+    const rows: Array<{ label: string; value: string; mono?: boolean; block?: boolean }> = [];
+    rows.push({
+      label: '来源',
+      value: item.source === 'config' ? `${originLabel(item.origin)} · ${item.configFile ?? ''}` : `${originLabel(item.origin)} · 目录自动发现`,
+      mono: item.source === 'config',
+    });
+    rows.push({ label: '类型', value: KIND_LABEL[item.kind] });
+
+    if (item.kind === 'control') {
+      const target = item.control?.target ?? '';
+      const action = item.control?.enable ? '启用' : '禁用';
+      rows.push({ label: '作用', value: `把${target === '*' ? '全部插件' : ` ID 匹配 ${target} 的插件`}设为${action}` });
+      if (item.spec) rows.push({ label: '声明', value: item.spec, mono: true });
+      rows.push({ label: '说明', value: 'plugins 数组按顺序处理，后面的规则会覆盖前面的同名规则。', block: true });
+      return rows;
+    }
+
+    if (item.spec && item.spec !== item.name) rows.push({ label: '声明', value: item.spec, mono: true });
+    if (item.packageName && item.packageName !== item.name) rows.push({ label: '包名', value: item.packageName, mono: true });
+    if (item.path) rows.push({ label: '路径', value: item.path, mono: true });
+    if (item.entryHint) rows.push({ label: '入口', value: item.entryHint, mono: true });
+    if (item.version) {
+      let value = `v${item.version}`;
+      if (item.kind === 'npm') {
+        value += item.cached ? '（已缓存在本机）' : '（未在缓存中找到，OpenCode 启动时安装）';
+      }
+      rows.push({ label: '版本', value });
+    }
+    if (item.description) rows.push({ label: '描述', value: item.description, block: true });
+    const status = item.enabled
+      ? item.rule
+        ? `已启用（由规则 ${item.rule} 重新启用）`
+        : '已启用'
+      : `已禁用${item.rule ? `（由规则 ${item.rule} 禁用）` : ''}`;
+    rows.push({ label: '状态', value: status });
+    if (item.size !== undefined) rows.push({ label: '大小', value: formatBytes(item.size) ?? '' });
+    const mtime = formatTime(item.mtime);
+    if (mtime) rows.push({ label: '修改时间', value: mtime });
+    if (item.options !== undefined) {
+      let text: string;
+      try {
+        text = JSON.stringify(redactOptions(item.options), null, 2) ?? String(item.options);
+      } catch {
+        text = String(item.options);
+      }
+      rows.push({ label: '选项', value: text, mono: true, block: true });
+    }
+    if (item.kind === 'npm' && !item.cached && item.version && !isExactNpmVersion(item.version)) {
+      rows.push({ label: '提示', value: `声明的版本范围是 ${item.version}；本机缓存中没有读到已安装版本。`, block: true });
+    }
+    return rows;
+  };
+
+  const renderDetail = (item: PluginItem) => {
+    const wrap = el('div', 'ocp-detail');
+    contentSlot.appendChild(wrap);
+
+    const topRow = el('div', 'ocp-detail-top');
+    const backSlot = el('div');
+    topRow.appendChild(backSlot);
+    addDisposer(
+      mountButton(backSlot, { label: '返回列表', variant: 'ghost', size: 'sm', onClick: closeDetail }).dispose,
+    );
+    const badges = el('div', 'ocp-badges');
+    badges.appendChild(makePill(KIND_LABEL[item.kind], 'neutral'));
+    badges.appendChild(makePill(originLabel(item.origin), 'neutral'));
+    const badge = badgeOf(item);
+    badges.appendChild(makePill(badge.label, badge.tone));
+    if (item.legacy) badges.appendChild(makePill('旧版 V1', 'neutral'));
+    topRow.appendChild(badges);
+    wrap.appendChild(topRow);
+
+    const card = el('section', 'ocp-card');
+    card.appendChild(el('div', 'ocp-detail-title', item.name));
+    card.appendChild(el('div', 'ocp-detail-hint', KIND_HINT[item.kind]));
+
+    const kv = el('dl', 'ocp-kv');
+    for (const row of detailRows(item)) {
+      kv.appendChild(el('dt', undefined, row.label));
+      const dd = el('dd', row.block ? 'ocp-kv-block' : undefined);
+      if (row.block && row.mono) {
+        const pre = el('pre', 'ocp-pre ocp-pre-inline', row.value);
+        dd.appendChild(pre);
+      } else {
+        const span = el('span', row.mono ? 'ocp-mono' : undefined, row.value);
+        dd.appendChild(span);
+      }
+      kv.appendChild(dd);
+    }
+    card.appendChild(kv);
+    wrap.appendChild(card);
+
+    const actions = el('div', 'ocp-actions');
+    const copySlot = el('div');
+    actions.appendChild(copySlot);
+    addDisposer(
+      mountButton(copySlot, {
+        label: '复制信息',
+        variant: 'default',
+        size: 'sm',
+        onClick: () => void copyInfo(item),
+      }).dispose,
+    );
+    if (item.kind !== 'control') {
+      const askSlot = el('div');
+      actions.appendChild(askSlot);
+      addDisposer(
+        mountButton(askSlot, {
+          label: '在对话中询问',
+          variant: 'secondary',
+          size: 'sm',
+          onClick: () => void askInChat(item),
+        }).dispose,
+      );
+    }
+    wrap.appendChild(actions);
+
+    if (item.kind !== 'control' && item.previewable && item.entryPath) {
+      const sepSlot = el('div', 'ocp-sep');
+      wrap.appendChild(sepSlot);
+      addDisposer(
+        mountSeparator(sepSlot, { label: `源码预览 · ${item.entryHint ?? fileName(item.entryPath)}` }).dispose,
+      );
+      const preview = state.preview && state.preview.key === item.key ? state.preview : null;
+      if (!preview || preview.status === 'loading') {
+        const loadingSlot = el('div', 'ocp-preview-loading');
+        wrap.appendChild(loadingSlot);
+        addDisposer(mountSpinner(loadingSlot, { size: 'sm', label: '读取源码…' }).dispose);
+      } else if (preview.status === 'error') {
+        wrap.appendChild(el('div', 'ocp-note', `无法读取源码：${preview.message ?? ''}`));
+      } else {
+        const pre = el('pre', 'ocp-pre');
+        pre.tabIndex = 0;
+        pre.textContent = preview.text ?? '';
+        wrap.appendChild(pre);
+        if (preview.truncated) {
+          const total = preview.lineCount ? `（共 ${preview.lineCount} 行）` : '';
+          wrap.appendChild(el('div', 'ocp-note', `内容较长，仅预览前 80 行${total}。`));
+        }
+      }
+    }
+  };
+
+  const matchesTab = (item: PluginItem): boolean => {
+    if (state.tab === 'all') return true;
+    return item.origin === state.tab;
+  };
+
+  const matchesQuery = (item: PluginItem): boolean => {
+    const query = state.query.trim().toLowerCase();
+    if (!query) return true;
+    const haystack = [
+      item.name,
+      item.spec,
+      item.path,
+      item.configFile,
+      item.description,
+      item.version,
+      item.packageName,
+      subtitleOf(item),
+      KIND_LABEL[item.kind],
+    ]
+      .filter(Boolean)
+      .join('\n')
+      .toLowerCase();
+    return query.split(/\s+/).every((part) => haystack.includes(part));
+  };
+
+  const renderList = (result: ScanResult) => {
+    const filtered = result.items.filter(matchesTab).filter(matchesQuery);
+
+    if (filtered.length === 0) {
+      if (state.query.trim()) {
+        addEmpty({
+          title: '没有匹配的条目',
+          body: `没有找到包含「${state.query.trim()}」的插件或规则。`,
+          action: { label: '清除搜索', onClick: () => clearSearch() },
+        });
+        return;
+      }
+      if (state.tab === 'project' && !state.directory) {
+        addEmpty({
+          title: '未打开项目',
+          body: '打开一个项目后，这里会显示项目级 opencode.json(c) 与 .opencode/plugins 中的插件。',
+        });
+        return;
+      }
+      if (state.tab === 'global') {
+        addEmpty({
+          title: '没有全局插件',
+          body: '在 ~/.config/opencode/opencode.json 的 plugins 字段，或 ~/.config/opencode/plugins/ 目录中添加插件，然后点“刷新”。',
+          action: { label: '刷新', onClick: () => void rescan() },
+        });
+        return;
+      }
+      if (state.tab === 'project') {
+        addEmpty({
+          title: '当前项目没有插件',
+          body: '在项目根目录的 opencode.json(c) 的 plugins 字段，或 .opencode/plugins/ 目录中添加插件，然后点“刷新”。',
+          action: { label: '刷新', onClick: () => void rescan() },
+        });
+        return;
+      }
+      addEmpty({
+        title: '还没有发现 OpenCode 插件',
+        body: '全局：~/.config/opencode/plugins/ 或 opencode.json 的 plugins 字段；项目：项目根目录的 .opencode/plugins/。添加后点“刷新”。',
+        action: { label: '刷新', onClick: () => void rescan() },
+      });
+      return;
+    }
+
+    const origins: Origin[] = state.tab === 'all' ? ['global', 'project'] : [state.tab];
+    for (const origin of origins) {
+      const group = filtered.filter((item) => item.origin === origin);
+      if (group.length === 0) continue;
+      const label = origin === 'global' ? '全局 · ~/.config/opencode' : `当前项目 · ${projectName(state.directory)}`;
+      const section = el('section', 'ocp-section');
+      contentSlot.appendChild(section);
+      const sepSlot = el('div', 'ocp-sep');
+      section.appendChild(sepSlot);
+      addDisposer(mountSeparator(sepSlot, { label }).dispose);
+      const listSlot = el('div', 'ocp-list');
+      section.appendChild(listSlot);
+      const handle = mountList(listSlot, {
+        items: group.map(toListItem),
+        selectedId: state.selectedKey,
+        ariaLabel: label,
+        onSelect: openDetail,
+      });
+      addDisposer(handle.dispose);
+    }
+  };
+
+  const renderDynamic = () => {
+    resetDynamic();
+    renderBanners();
+
+    if (state.loading && !state.result) {
+      const slot = el('div', 'ocp-loading');
+      contentSlot.appendChild(slot);
+      addDisposer(mountSpinner(slot, { label: '正在读取 OpenCode 插件…' }).dispose);
+      return;
+    }
+    if (!state.result) {
+      if (state.error) {
+        addEmpty({
+          title: '无法读取插件列表',
+          body: '请确认安装扩展时已批准 files / filesystem 权限，然后点“刷新”。',
+          action: { label: '重试', onClick: () => void rescan() },
+        });
+      }
+      return;
+    }
+
+    const selected = state.selectedKey
+      ? state.result.items.find((item) => item.key === state.selectedKey)
+      : undefined;
+    if (selected) {
+      renderDetail(selected);
+      return;
+    }
+    renderList(state.result);
+  };
+
+  const rescan = async () => {
+    const generation = ++scanGeneration;
+    state.loading = true;
+    state.error = null;
+    refreshButton.update({ loading: true });
+    updateChrome();
+    renderDynamic();
+
+    try {
+      const result = await discoverPlugins(fs, { hasProject: Boolean(state.directory) });
+      if (generation !== scanGeneration) return;
+      state.result = result;
+      state.loading = false;
+      state.scannedAt = Date.now();
+      if (state.selectedKey && !result.items.some((item) => item.key === state.selectedKey)) {
+        state.selectedKey = null;
+        state.preview = null;
+      }
+    } catch (error) {
+      if (generation !== scanGeneration) return;
+      state.loading = false;
+      state.error = describeError(error);
+      state.scannedAt = Date.now();
+    }
+    refreshButton.update({ loading: false });
+    updateChrome();
+    renderDynamic();
+  };
+
+  const clearSearch = () => {
+    state.query = '';
+    if (mounted) search.update({ value: '' });
+    renderDynamic();
+  };
+
+  const mountShell = () => {
+    const app = el('div', 'ocp-app');
+    root.appendChild(app);
+
+    const top = el('header', 'ocp-top');
+    app.appendChild(top);
+
+    const titleRow = el('div', 'ocp-titlebar');
+    const heading = el('div', 'ocp-heading');
+    heading.appendChild(el('h1', 'ocp-title', 'OpenCode 插件'));
+    subtitleEl = el('div', 'ocp-sub', '读取 opencode.json(c) 与 plugins 目录');
+    heading.appendChild(subtitleEl);
+    const refreshSlot = el('div', 'ocp-refresh');
+    titleRow.append(heading, refreshSlot);
+    top.appendChild(titleRow);
+
+    refreshButton = mountButton(refreshSlot, {
+      label: '刷新',
+      variant: 'secondary',
+      size: 'sm',
+      onClick: () => void rescan(),
+    });
+
+    const tabsSlot = el('div', 'ocp-tabs');
+    top.appendChild(tabsSlot);
+    tabs = mountTabs(tabsSlot, {
+      items: tabItems(),
+      activeId: state.tab,
+      onChange: (id) => {
+        if (id !== 'all' && id !== 'global' && id !== 'project') return;
+        state.tab = id;
+        tabs.update({ activeId: state.tab });
+        renderDynamic();
+      },
+    });
+
+    const searchSlot = el('div', 'ocp-search');
+    top.appendChild(searchSlot);
+    search = mountSearchField(searchSlot, {
+      value: state.query,
+      placeholder: '搜索插件名、路径或来源',
+      label: '搜索插件',
+      onChange: (value) => {
+        state.query = value;
+        search.update({ value });
+        renderDynamic();
+      },
+    });
+
+    bannerSlot = el('div', 'ocp-banners');
+    app.appendChild(bannerSlot);
+
+    contentSlot = el('main', 'ocp-scroll');
+    contentSlot.tabIndex = -1;
+    app.appendChild(contentSlot);
+
+    const footer = el('footer', 'ocp-footer');
+    footerEl = el('span', 'ocp-footer-text', '只读视图 · 不会修改 OpenCode 配置');
+    footer.appendChild(footerEl);
+    app.appendChild(footer);
+  };
+
+  host.onReady((ctx) => {
+    applyHostReady(ctx, document.documentElement);
+
+    if (!mounted) {
+      mounted = true;
+      root.dataset.ocpReady = 'true';
+      mountShell();
+    }
+
+    const directory = ctx.directory ?? null;
+    if (directory !== lastDirectory) {
+      lastDirectory = directory;
+      state.directory = directory;
+      state.selectedKey = null;
+      state.preview = null;
+      void rescan();
+    } else if (!state.result && !state.loading) {
+      void rescan();
+    }
+  });
+}

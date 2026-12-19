@@ -1,0 +1,20 @@
+{
+  "name": "opencode-plugins-extension",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "OpenChamber 扩展：在侧栏面板中展示 OpenCode 已配置 / 已发现的插件（只读）。",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "build:preview": "node scripts/build.mjs --preview",
+    "check": "node scripts/check.mjs",
+    "test": "node --test test/core.test.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@openchamber/sdk": "2.11.0",
+    "@types/node": "^22.10.0",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.9.3"
+  }
+}

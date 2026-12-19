@@ -1,0 +1,36 @@
+{
+  "name": "opencode-plugins-panel",
+  "version": "1.0.0",
+  "private": true,
+  "description": "OpenChamber 扩展：在侧栏展示 OpenCode 已配置 / 已发现的插件（全局与当前项目，只读）。",
+  "license": "MIT",
+  "openchamber": {
+    "apiVersion": 1,
+    "engines": {
+      "openchamber": ">=1.24.0"
+    },
+    "contributes": {
+      "panel": {
+        "id": "opencode-plugins",
+        "name": "OpenCode Plugins",
+        "icon": "icon.svg",
+        "entry": "panel/index.html",
+        "mobile": true
+      },
+      "page": {
+        "entry": "panel/index.html",
+        "title": "OpenCode Plugins",
+        "mobile": true
+      },
+      "capabilities": [
+        "files"
+      ],
+      "filesystem": [
+        "~/.config/opencode",
+        "~/.config/opencode/**",
+        "~/.cache/opencode/node_modules/*/package.json",
+        "~/.cache/opencode/node_modules/@*/*/package.json"
+      ]
+    }
+  }
+}
