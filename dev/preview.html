@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>OpenCode Plugins · 预览</title>
+    <link rel="stylesheet" href="../opencode-plugins/panel/panel.css" />
+    <style>
+      html,
+      body {
+        margin: 0;
+        min-height: 100%;
+      }
+      body {
+        background: #e8e6e1;
+        display: flex;
+        justify-content: center;
+        align-items: flex-start;
+        padding: 28px 20px 48px;
+        box-sizing: border-box;
+        font-family: 'Segoe UI', 'Microsoft YaHei UI', system-ui, sans-serif;
+      }
+      .stage {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 12px;
+      }
+      .caption {
+        font-size: 12px;
+        color: #6b6a66;
+        letter-spacing: 0.02em;
+      }
+      .frame {
+        width: 372px;
+        height: 760px;
+        border-radius: 14px;
+        border: 0.5px solid rgba(0, 0, 0, 0.14);
+        box-shadow:
+          0 1px 2px rgba(0, 0, 0, 0.06),
+          0 18px 40px -12px rgba(0, 0, 0, 0.22);
+        background: var(--oc-bg, #fbfbfa);
+        color: var(--oc-fg, #1d1d1f);
+        overflow: hidden;
+        font-size: 14px;
+        line-height: 1.45;
+      }
+      .frame.wide {
+        width: 720px;
+        height: 560px;
+      }
+      #root {
+        height: 100%;
+      }
+      #toast-log {
+        display: none;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="stage">
+      <div class="caption" id="caption"></div>
+      <div class="frame" id="frame">
+        <div id="root"></div>
+      </div>
+    </div>
+    <script src="preview.bundle.js"></script>
+    <script>
+      const p = new URLSearchParams(location.search);
+      const frame = document.getElementById('frame');
+      if (p.get('surface') === 'page') frame.classList.add('wide');
+      const parts = ['OpenCode Plugins 面板预览'];
+      if (p.get('theme') === 'dark') parts.push('深色');
+      if (p.get('item')) parts.push('详情：' + p.get('item'));
+      if (p.get('surface') === 'page') parts.push('全屏页面');
+      document.getElementById('caption').textContent = parts.join(' · ');
+    </script>
+  </body>
+</html>

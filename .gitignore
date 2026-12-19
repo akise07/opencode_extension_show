@@ -3,4 +3,3 @@ dev/preview.bundle.js
 *.zip
 .workbuddy/
 .DS_Store
-dev/
