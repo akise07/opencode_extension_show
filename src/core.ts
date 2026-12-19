@@ -77,6 +77,18 @@ export interface PluginItem {
   entryPath?: string;
   entryHint?: string;
   control?: ControlInfo;
+  /** 从入口源码静态解析出的插件 ID（OpenCode 用它做启用 / 禁用规则匹配）。 */
+  id?: string;
+  /** 解析不到 ID 时按包名 / 文件名推断的候选 ID。 */
+  idGuess?: string;
+  /** 是否真正读到了入口源码（读到了却没有 id，说明插件未声明 ID，不能通过配置开关）。 */
+  idChecked?: boolean;
+  /** 配置来源：条目所在的字段与数组下标（用于精确改写配置）。 */
+  configField?: 'plugins' | 'plugin';
+  configIndex?: number;
+  /** 已安装缓存：包目录（可读路径）与 npm/ 下的规格目录名。 */
+  cachePath?: string;
+  cacheKey?: string;
 }
 
 export interface ScanCounts {
@@ -102,7 +114,8 @@ export interface ScanOptions {
 }
 
 export const GLOBAL_BASE = '~/.config/opencode';
-export const GLOBAL_CACHE_BASE = '~/.cache/opencode/node_modules';
+/** OpenCode V2 把插件包装在 ~/.cache/opencode/npm/<规格目录>/<时间戳>/node_modules/<包>/。 */
+export const NPM_CACHE_ROOT = '~/.cache/opencode/npm';
 
 const SCRIPT_EXTS = ['.ts', '.js', '.mjs', '.cjs', '.mts'];
 const DIR_PACKAGE_ENTRIES = ['index.ts', 'index.js', 'server.ts', 'server.js'];
@@ -408,6 +421,12 @@ function normalizeConfigEntry(entry: unknown): NormalizedEntry | null {
   return null;
 }
 
+/** 读取配置数组中一个条目的规格字符串（字符串条目或 { package } 对象）。 */
+export function configEntrySpec(entry: unknown): string | null {
+  const normalized = normalizeConfigEntry(entry);
+  return normalized ? normalized.spec : null;
+}
+
 async function safeStat(
   fs: FsBridge,
   path: string,
@@ -428,10 +447,48 @@ async function safeStat(
   }
 }
 
-async function readPackageJson(
-  fs: FsBridge,
-  path: string,
-): Promise<{ name?: string; version?: string; description?: string } | null> {
+interface PackageJsonInfo {
+  name?: string;
+  version?: string;
+  description?: string;
+  /** exports / main 指向的入口（相对包目录）。 */
+  entryRel?: string;
+}
+
+/** 从 package.json 的 exports / main 选取入口（相对包目录的路径）。 */
+export function pickPackageEntry(data: Record<string, unknown>): string | undefined {
+  const pick = (value: unknown, depth = 0): string | undefined => {
+    if (depth > 5) return undefined;
+    if (typeof value === 'string') return value;
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      const record = value as Record<string, unknown>;
+      return (
+        pick(record.import, depth + 1) ??
+        pick(record.node, depth + 1) ??
+        pick(record.default, depth + 1) ??
+        pick(record.browser, depth + 1) ??
+        pick(record.require, depth + 1)
+      );
+    }
+    return undefined;
+  };
+  let rel: string | undefined;
+  const exp = data.exports;
+  if (exp !== undefined) {
+    if (exp && typeof exp === 'object' && !Array.isArray(exp) && '.' in (exp as object)) {
+      rel = pick((exp as Record<string, unknown>)['.']);
+    } else {
+      rel = pick(exp);
+    }
+  }
+  if (!rel && typeof data.main === 'string') rel = data.main;
+  if (!rel) rel = 'index.js';
+  rel = rel.replace(/^\.\//, '').replace(/\\/g, '/');
+  if (!rel || rel.startsWith('/') || rel.split('/').includes('..')) return undefined;
+  return rel;
+}
+
+async function readPackageJson(fs: FsBridge, path: string): Promise<PackageJsonInfo | null> {
   try {
     const { content } = await fs.readFile(path);
     const data = JSON.parse(content) as Record<string, unknown>;
@@ -440,6 +497,7 @@ async function readPackageJson(
       name: typeof data.name === 'string' ? data.name : undefined,
       version: typeof data.version === 'string' ? data.version : undefined,
       description: typeof data.description === 'string' ? data.description : undefined,
+      entryRel: pickPackageEntry(data),
     };
   } catch {
     return null;
@@ -471,12 +529,13 @@ async function probeLocalTarget(
 
   const pkgPath = `${probePath}/package.json`;
   const pkgStat = await safeStat(fs, pkgPath, problems);
-  let pkg: { name?: string; version?: string; description?: string } | null = null;
+  let pkg: PackageJsonInfo | null = null;
   if (pkgStat && pkgStat.kind === 'file') pkg = await readPackageJson(fs, pkgPath);
 
   let entryHint: string | undefined;
   let entryPath: string | undefined;
-  for (const candidate of DIR_PACKAGE_ENTRIES) {
+  const candidates = pkg?.entryRel ? [pkg.entryRel, ...DIR_PACKAGE_ENTRIES] : DIR_PACKAGE_ENTRIES;
+  for (const candidate of candidates) {
     const candidatePath = `${probePath}/${candidate}`;
     const candidateStat = await safeStat(fs, candidatePath, problems);
     if (candidateStat && candidateStat.kind === 'file') {
@@ -491,7 +550,6 @@ async function probeLocalTarget(
     packageName: pkg?.name,
     version: pkg?.version,
     description: pkg?.description,
-    size: stat.size,
     mtime: stat.mtime,
     entryHint,
     entryPath,
@@ -556,11 +614,12 @@ async function scanDirectory(
     // V2：plugins/ 下一层目录如果是插件包（有 package.json 或入口文件）就展示。
     const pkgPath = `${full}/package.json`;
     const pkgStat = await safeStat(fs, pkgPath, problems);
-    let pkg: { name?: string; version?: string; description?: string } | null = null;
+    let pkg: PackageJsonInfo | null = null;
     if (pkgStat && pkgStat.kind === 'file') pkg = await readPackageJson(fs, pkgPath);
 
     let entryHint: string | undefined;
-    for (const candidate of DIR_PACKAGE_ENTRIES) {
+    const candidates = pkg?.entryRel ? [pkg.entryRel, ...DIR_PACKAGE_ENTRIES] : DIR_PACKAGE_ENTRIES;
+    for (const candidate of candidates) {
       const candidateStat = await safeStat(fs, `${full}/${candidate}`, problems);
       if (candidateStat && candidateStat.kind === 'file') {
         entryHint = candidate;
@@ -582,7 +641,6 @@ async function scanDirectory(
       description: pkg?.description,
       enabled: true,
       legacy: loc.legacy,
-      size: pkgStat?.kind === 'file' ? pkgStat.size : undefined,
       mtime: pkgStat?.kind === 'file' ? pkgStat.mtime : undefined,
       previewable: Boolean(entryPath),
       entryPath,
@@ -593,28 +651,272 @@ async function scanDirectory(
   return items;
 }
 
-function candidateIds(item: PluginItem): string[] {
+/** 拆分 npm 缓存目录名：`@scope/name@latest` → { name: '@scope/name', range: 'latest' }。 */
+export function splitCacheKey(key: string): { name: string; range?: string } | null {
+  if (key.startsWith('git-')) return null;
+  let at: number;
+  if (key.startsWith('@')) {
+    const slash = key.indexOf('/');
+    if (slash < 0) return null;
+    at = key.indexOf('@', slash);
+  } else {
+    at = key.indexOf('@');
+  }
+  const name = at > 0 ? key.slice(0, at) : key;
+  const range = at > 0 ? key.slice(at + 1) : undefined;
+  if (!name || name.endsWith('/')) return null;
+  return { name, range: range || undefined };
+}
+
+export function stripScope(name: string): string {
+  const slash = name.lastIndexOf('/');
+  return slash >= 0 ? name.slice(slash + 1) : name;
+}
+
+/** 解析不到源码 ID 时，按包名 / 文件名给出最可能的插件 ID。 */
+export function guessPluginId(item: PluginItem): string | undefined {
+  switch (item.kind) {
+    case 'npm':
+    case 'git':
+      return item.packageName ? stripScope(item.packageName) : undefined;
+    case 'local':
+      if (item.packageName) return stripScope(item.packageName);
+      return baseNameOf((item.path ?? '').replace(/[\\/]+$/, '')) || undefined;
+    case 'dir-package':
+      if (item.packageName) return stripScope(item.packageName);
+      return item.name || baseNameOf(item.path ?? '') || undefined;
+    case 'dir-file':
+      return item.name.replace(/\.[^.]+$/, '') || undefined;
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * 用于和开关规则比对的一组 ID。
+ * 解析到真实插件 ID 时只用它（与 OpenCode 行为一致）；否则退回名称候选。
+ */
+export function ruleIdsForItem(item: PluginItem): string[] {
+  if (item.id) return [item.id];
+  // 入口源码已确认没有声明 id：OpenCode 的规则不会匹配到它
+  if (item.idChecked) return [];
   const ids = new Set<string>();
+  const add = (value: string | undefined) => {
+    if (value) ids.add(value);
+  };
+  add(item.idGuess);
   if (item.packageName) {
-    ids.add(item.packageName);
-    const tail = item.packageName.includes('/') ? item.packageName.split('/').pop() : item.packageName;
-    if (tail) ids.add(tail);
+    add(item.packageName);
+    add(stripScope(item.packageName));
   }
-  if (item.kind === 'dir-file') {
-    ids.add(item.name);
-    ids.add(item.name.replace(/\.[^.]+$/, ''));
-  } else if (item.name) {
-    ids.add(item.name);
-  }
-  if (item.kind === 'npm' && item.name) {
-    const tail = item.name.includes('/') ? item.name.split('/').pop() : item.name;
-    if (tail) ids.add(tail);
-  }
-  if (item.path && item.source === 'config') {
-    const base = baseNameOf(item.path);
-    if (base) ids.add(base);
-  }
+  add(item.name);
+  if (item.kind === 'dir-file') add(item.name.replace(/\.[^.]+$/, ''));
+  if (item.kind === 'npm' && item.name) add(stripScope(item.name));
+  if (item.kind === 'local' && item.path) add(baseNameOf(item.path.replace(/[\\/]+$/, '')));
   return [...ids].filter(Boolean);
+}
+
+/**
+ * 从插件入口源码静态提取插件 ID（OpenCode V2 插件导出的对象形如
+ * `{ id: "opencode-magic-context", server, setup }`，打包后 id 后面紧跟
+ * setup / server / hooks 等字段）。找不到时返回 undefined。
+ */
+export function extractPluginId(source: string): string | undefined {
+  const objectRe = /\{\s*id\s*:\s*["']([A-Za-z0-9][A-Za-z0-9._-]{0,63})["']\s*,([^{}]{0,300})/g;
+  let best: { id: string; score: number } | undefined;
+  for (const match of source.matchAll(objectRe)) {
+    const id = match[1];
+    if (!id) continue;
+    const rest = match[2] ?? '';
+    let score = 0;
+    if (/^\s*(setup|server|hooks|config)\b/.test(rest)) score += 3;
+    else if (/\b(setup|server|hooks)\b/.test(rest)) score += 1;
+    // 同分时取更靠后的：打包产物通常在文件末尾导出默认插件
+    if (!best || score >= best.score) best = { id, score };
+  }
+  return best && best.score > 0 ? best.id : undefined;
+}
+
+// ---------------------------------------------------------------------------
+// OpenCode 插件缓存（~/.cache/opencode/npm/<规格目录>/<时间戳>/…）
+// ---------------------------------------------------------------------------
+
+export interface CachePackage {
+  name: string;
+  version?: string;
+  description?: string;
+  /** 包目录（可读路径 ~/.cache/opencode/npm/…/node_modules/<包名>）。 */
+  dirPath: string;
+  entryRel?: string;
+  /** 入口文件（可读路径）。 */
+  entryPath?: string;
+}
+
+export interface CacheEntry {
+  /** npm/ 下的规格目录名：npm 包为 `name@范围`，Git 安装为 `git-<仓库>-<哈希>`。 */
+  key: string;
+  dirPath: string;
+  stamp: string;
+  /** 根 package.json 的 dependencies：包名 → 安装规格。 */
+  deps: Record<string, string>;
+  packages: CachePackage[];
+}
+
+async function readJsonObject(fs: FsBridge, path: string): Promise<Record<string, unknown> | null> {
+  try {
+    const { content } = await fs.readFile(path);
+    const data = JSON.parse(content) as unknown;
+    return data && typeof data === 'object' && !Array.isArray(data) ? (data as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function readCacheSpecDir(fs: FsBridge, key: string): Promise<CacheEntry | null> {
+  const dirPath = `${NPM_CACHE_ROOT}/${key}`;
+  let stamps: string[] = [];
+  try {
+    const listing = await fs.listDir(dirPath);
+    stamps = listing.entries
+      .filter((entry) => entry.kind === 'directory' && /^\d+$/.test(entry.name))
+      .map((entry) => entry.name)
+      .sort((a, b) => Number(b) - Number(a));
+  } catch {
+    return null;
+  }
+  for (const stamp of stamps.slice(0, 3)) {
+    const stampDir = `${dirPath}/${stamp}`;
+    const rootPkg = await readJsonObject(fs, `${stampDir}/package.json`);
+    if (!rootPkg) continue;
+    const deps: Record<string, string> = {};
+    const rawDeps = rootPkg.dependencies;
+    if (rawDeps && typeof rawDeps === 'object' && !Array.isArray(rawDeps)) {
+      for (const [name, spec] of Object.entries(rawDeps as Record<string, unknown>)) {
+        if (typeof spec === 'string') deps[name] = spec;
+      }
+    }
+    let names = Object.keys(deps);
+    if (names.length === 0) {
+      const parsed = splitCacheKey(key);
+      if (parsed) names = [parsed.name];
+    }
+    const packages: CachePackage[] = [];
+    for (const name of names) {
+      const pkgDir = `${stampDir}/node_modules/${name}`;
+      const pkg = await readPackageJson(fs, `${pkgDir}/package.json`);
+      if (!pkg) continue;
+      const entryRel = pkg.entryRel ?? pickPackageEntry({});
+      packages.push({
+        name: pkg.name ?? name,
+        version: pkg.version,
+        description: pkg.description,
+        dirPath: pkgDir,
+        entryRel,
+        entryPath: entryRel ? `${pkgDir}/${entryRel}` : undefined,
+      });
+    }
+    if (packages.length > 0) return { key, dirPath, stamp, deps, packages };
+  }
+  return null;
+}
+
+/** 读取本机 OpenCode 已安装的插件缓存；目录不存在或未授权时返回空数组。 */
+export async function readNpmCache(fs: FsBridge, problems: ScanProblem[] = []): Promise<CacheEntry[]> {
+  const rootStat = await safeStat(fs, NPM_CACHE_ROOT, problems);
+  if (!rootStat || rootStat.kind !== 'directory') return [];
+  const keys: string[] = [];
+  try {
+    const listing = await fs.listDir(NPM_CACHE_ROOT);
+    for (const entry of listing.entries) {
+      if (entry.kind !== 'directory' || entry.name.startsWith('.')) continue;
+      if (entry.name.startsWith('@')) {
+        try {
+          const scoped = await fs.listDir(`${NPM_CACHE_ROOT}/${entry.name}`);
+          for (const sub of scoped.entries) {
+            if (sub.kind === 'directory' && !sub.name.startsWith('.')) keys.push(`${entry.name}/${sub.name}`);
+          }
+        } catch {
+          // 忽略无法读取的 scope 目录
+        }
+      } else {
+        keys.push(entry.name);
+      }
+    }
+  } catch (error) {
+    problems.push({ level: 'warning', file: NPM_CACHE_ROOT, message: describeError(error) });
+    return [];
+  }
+  keys.sort();
+  const entries: CacheEntry[] = [];
+  for (const key of keys) {
+    const entry = await readCacheSpecDir(fs, key);
+    if (entry) entries.push(entry);
+  }
+  return entries;
+}
+
+function matchNpmCacheEntry(
+  cache: CacheEntry[],
+  npm: { name: string; version?: string },
+  rawSpec: string,
+): CacheEntry | undefined {
+  return (
+    cache.find((entry) => entry.key === rawSpec) ??
+    cache.find((entry) => entry.key === `${npm.name}@${npm.version ?? 'latest'}`) ??
+    cache.find((entry) => entry.key === npm.name) ??
+    cache.find((entry) => entry.key.startsWith(`${npm.name}@`))
+  );
+}
+
+function matchGitCacheEntry(
+  cache: CacheEntry[],
+  rawSpec: string,
+): { entry: CacheEntry; pkg: CachePackage } | undefined {
+  const base = rawSpec.split('#')[0]?.split('::')[0] ?? rawSpec;
+  const predicates: Array<(dep: string) => boolean> = [
+    (dep) => dep === rawSpec,
+    (dep) => (dep.split('#')[0]?.split('::')[0] ?? dep) === base,
+  ];
+  for (const predicate of predicates) {
+    for (const entry of cache) {
+      if (!entry.key.startsWith('git-')) continue;
+      for (const [name, depSpec] of Object.entries(entry.deps)) {
+        if (!predicate(depSpec)) continue;
+        const pkg = entry.packages.find((item) => item.name === name) ?? entry.packages[0];
+        if (pkg) return { entry, pkg };
+      }
+    }
+  }
+  return undefined;
+}
+
+const ID_SOURCE_MAX_BYTES = 1_500_000;
+
+interface IdLookupResult {
+  id?: string;
+  /** 是否成功读取入口源码并做过 ID 解析（文件过大 / 读取失败时为 false）。 */
+  checked: boolean;
+}
+
+async function resolvePluginIdFromEntry(
+  fs: FsBridge,
+  path: string,
+  memo: Map<string, IdLookupResult>,
+): Promise<IdLookupResult> {
+  const cached = memo.get(path);
+  if (cached) return cached;
+  let result: IdLookupResult = { checked: false };
+  try {
+    const stat = await fs.stat(path);
+    if (stat.kind === 'file' && stat.size > 0 && stat.size <= ID_SOURCE_MAX_BYTES) {
+      const { content } = await fs.readFile(path);
+      result = { id: extractPluginId(content), checked: true };
+    }
+  } catch {
+    // 忽略：静态 ID 解析失败不影响列表
+  }
+  memo.set(path, result);
+  return result;
 }
 
 export function ruleMatches(target: string, ids: readonly string[]): boolean {
@@ -645,8 +947,6 @@ export async function discoverPlugins(fs: FsBridge, options: ScanOptions): Promi
   }
 
   // 2) 配置条目，按优先级从低到高读取；rules 按出现顺序累积。
-  const cacheMemo = new Map<string, { version?: string; description?: string } | null>();
-
   for (const loc of configLocations(options.hasProject)) {
     const st = await safeStat(fs, loc.path, problems);
     if (!st || st.kind !== 'file') continue;
@@ -710,6 +1010,8 @@ export async function discoverPlugins(fs: FsBridge, options: ScanOptions): Promi
           enabled: true,
           legacy,
           options: entry.options,
+          configField: field === 'plugin' ? 'plugin' : 'plugins',
+          configIndex: index,
         };
 
         if (!legacy && isRuleSpec(entry.spec)) {
@@ -723,7 +1025,11 @@ export async function discoverPlugins(fs: FsBridge, options: ScanOptions): Promi
         if (isLocalSpec(entry.spec)) {
           const resolved = resolveLocalSpec(entry.spec, loc.base);
           const probed = await probeLocalTarget(fs, resolved, problems);
-          if (!legacy) rules.push({ raw: entry.spec, target: baseNameOf(resolved.replace(/[\\/]+$/, '')), enable: true, explicit: false });
+          if (!legacy) {
+            const base = baseNameOf(resolved.replace(/[\\/]+$/, ''));
+            rules.push({ raw: entry.spec, target: base, enable: true, explicit: false });
+            if (base.includes('.')) rules.push({ raw: entry.spec, target: base.replace(/\.[^.]+$/, ''), enable: true, explicit: false });
+          }
           configItems.push({
             ...base,
             ...probed,
@@ -742,22 +1048,18 @@ export async function discoverPlugins(fs: FsBridge, options: ScanOptions): Promi
 
         const npm = parseNpmSpec(entry.spec);
         if (npm) {
-          if (!cacheMemo.has(npm.name)) {
-            const cachePath = `${GLOBAL_CACHE_BASE}/${npm.name}/package.json`;
-            const cacheStat = await safeStat(fs, cachePath, problems);
-            const info = cacheStat && cacheStat.kind === 'file' ? await readPackageJson(fs, cachePath) : null;
-            cacheMemo.set(npm.name, info ? { version: info.version, description: info.description } : null);
+          if (!legacy) {
+            rules.push({ raw: entry.spec, target: npm.name, enable: true, explicit: false });
+            const scopedTail = stripScope(npm.name);
+            if (scopedTail !== npm.name) rules.push({ raw: entry.spec, target: scopedTail, enable: true, explicit: false });
           }
-          const cached = cacheMemo.get(npm.name) ?? null;
-          if (!legacy) rules.push({ raw: entry.spec, target: npm.name, enable: true, explicit: false });
           configItems.push({
             ...base,
             kind: 'npm',
             name: npm.name,
             packageName: npm.name,
-            version: cached?.version ?? npm.version,
-            description: cached?.description,
-            cached: Boolean(cached),
+            version: npm.version,
+            cached: false,
           });
         } else {
           if (!legacy) rules.push({ raw: entry.spec, target: entry.spec, enable: true, explicit: false });
@@ -769,12 +1071,61 @@ export async function discoverPlugins(fs: FsBridge, options: ScanOptions): Promi
 
   const items: PluginItem[] = [...configItems, ...dirItems];
 
-  // 3) 用规则回填启用状态：后面的规则覆盖前面的。
+  // 3) 读取本机 OpenCode 插件缓存，补全已安装版本、描述与入口文件。
+  const cache = await readNpmCache(fs, problems);
+  for (const item of items) {
+    if (item.kind === 'npm' && item.packageName) {
+      const npm = parseNpmSpec(item.spec ?? item.name);
+      const rawSpec = item.spec ?? item.name;
+      const entry = matchNpmCacheEntry(cache, { name: item.packageName, version: npm?.version }, rawSpec);
+      if (!entry) continue;
+      const pkg = entry.packages.find((candidate) => candidate.name === item.packageName) ?? entry.packages[0];
+      if (!pkg) continue;
+      item.cached = true;
+      item.cacheKey = entry.key;
+      item.cachePath = pkg.dirPath;
+      if (pkg.version) item.version = pkg.version;
+      if (pkg.description) item.description = pkg.description;
+      if (pkg.entryPath) {
+        item.entryPath = pkg.entryPath;
+        item.entryHint = pkg.entryRel ?? baseNameOf(pkg.entryPath);
+        item.previewable = true;
+      }
+    } else if (item.kind === 'git' && item.spec) {
+      const matched = matchGitCacheEntry(cache, item.spec);
+      if (!matched) continue;
+      item.cached = true;
+      item.cacheKey = matched.entry.key;
+      item.cachePath = matched.pkg.dirPath;
+      item.packageName = matched.pkg.name;
+      item.version = matched.pkg.version;
+      item.description = matched.pkg.description;
+      if (matched.pkg.entryPath) {
+        item.entryPath = matched.pkg.entryPath;
+        item.entryHint = matched.pkg.entryRel ?? baseNameOf(matched.pkg.entryPath);
+        item.previewable = true;
+      }
+    }
+  }
+
+  // 4) 解析插件 ID（静态读取入口源码）并给出名称推断，用于规则匹配与开关。
+  const idMemo = new Map<string, IdLookupResult>();
+  for (const item of items) {
+    if (item.kind === 'control') continue;
+    item.idGuess = guessPluginId(item);
+    const entryFile = item.entryPath ?? (item.kind === 'dir-file' ? item.path : undefined);
+    if (!entryFile) continue;
+    const lookup = await resolvePluginIdFromEntry(fs, entryFile, idMemo);
+    item.idChecked = lookup.checked;
+    if (lookup.id) item.id = lookup.id;
+  }
+
+  // 5) 用规则回填启用状态：后面的规则覆盖前面的。
   for (const item of items) {
     if (item.kind === 'control') continue;
     let enabled = true;
     let rule: string | undefined;
-    const ids = candidateIds(item);
+    const ids = ruleIdsForItem(item);
     for (const r of rules) {
       if (!ruleMatches(r.target, ids)) continue;
       enabled = r.enable;
@@ -785,7 +1136,7 @@ export async function discoverPlugins(fs: FsBridge, options: ScanOptions): Promi
     item.rule = rule;
   }
 
-  // 4) 汇总。
+  // 6) 汇总。
   const counts: ScanCounts = {
     total: 0,
     enabled: 0,

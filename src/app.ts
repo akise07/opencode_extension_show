@@ -13,12 +13,14 @@ import {
   mountSeparator,
   mountSpinner,
   mountTabs,
+  mountTextField,
   type BannerProps,
   type ButtonHandle,
   type ListItem,
   type SearchFieldHandle,
   type TabsHandle,
   type TabsProps,
+  type TextFieldHandle,
   type Tone,
 } from '@openchamber/sdk/ui';
 import {
@@ -28,12 +30,20 @@ import {
   formatBytes,
   isExactNpmVersion,
   redactOptions,
+  ruleIdsForItem,
   type EntryKind,
   type FsBridge,
   type Origin,
   type PluginItem,
   type ScanResult,
-} from './core';
+} from './core.ts';
+import {
+  addPluginSpec,
+  parseAddInput,
+  resolveAddTarget,
+  setPluginEnabled,
+  type WritableFs,
+} from './mutate.ts';
 
 /** 面板实际用到的 host 能力（HostClient 结构兼容）。 */
 export interface AppHost {
@@ -41,6 +51,7 @@ export interface AppHost {
   readFile(path: string): Promise<{ content: string }>;
   listDir(path: string): Promise<{ entries: { name: string; kind: 'file' | 'directory' | 'other' }[] }>;
   stat(path: string): Promise<{ kind: 'file' | 'directory' | 'other' | 'missing'; size: number; mtime: number }>;
+  writeFile(path: string, content: string): Promise<unknown>;
   writeClipboard(text: string): Promise<void>;
   compose(request: { text: string; mode?: 'append' | 'replace' }): Promise<void>;
   toast(request: { kind: 'info' | 'success' | 'error'; message: string }): Promise<void>;
@@ -67,6 +78,13 @@ interface State {
   error: string | null;
   selectedKey: string | null;
   preview: PreviewState | null;
+  /** 是否正在显示「新增插件」表单。 */
+  adding: boolean;
+  addInput: string;
+  addScope: Origin;
+  addError: string | null;
+  addBusy: boolean;
+  toggleBusy: boolean;
 }
 
 const KIND_LABEL: Record<EntryKind, string> = {
@@ -80,9 +98,9 @@ const KIND_LABEL: Record<EntryKind, string> = {
 };
 
 const KIND_HINT: Record<EntryKind, string> = {
-  npm: '在 opencode.json(c) 的 plugins 字段中声明的 npm 包。OpenCode 启动时会把它们安装到 ~/.cache/opencode/node_modules。',
+  npm: '在 opencode.json(c) 的 plugins 字段中声明的 npm 包。OpenCode 启动时会把它们安装到 ~/.cache/opencode/npm。',
   local: '配置里直接指向的本地插件目录或文件。',
-  git: '以 Git 仓库或 URL 形式声明的插件。',
+  git: '以 GitHub 仓库 / Git 地址形式声明的插件，由 OpenCode 下载安装。',
   control: 'plugins 数组里的启用 / 禁用规则（-id、* 或前缀通配），用于开关其它插件，本身不是插件。',
   'dir-file': '放在插件目录中的单文件插件，OpenCode 启动时自动加载。',
   'dir-package': '放在 plugins/ 目录中的插件包（含 package.json 或 index / server 入口），自动加载。',
@@ -205,11 +223,12 @@ function summaryText(item: PluginItem): string {
   lines.push(`类型：${KIND_LABEL[item.kind]}`);
   const from = item.source === 'config' ? item.configFile ?? '' : '目录自动发现';
   lines.push(`来源：${originLabel(item.origin)} · ${from}`);
+  if (item.id) lines.push(`插件 ID：${item.id}`);
   if (item.packageName && item.packageName !== item.name) lines.push(`包名：${item.packageName}`);
   if (item.path) lines.push(`路径：${item.path}`);
   if (item.entryHint) lines.push(`入口：${item.entryHint}`);
   if (item.version) {
-    const cached = item.kind === 'npm' ? (item.cached ? '（已缓存）' : '（未在缓存中找到）') : '';
+    const cached = item.kind === 'npm' || item.kind === 'git' ? (item.cached ? '（已缓存）' : '（未安装）') : '';
     lines.push(`版本：${item.version}${cached}`);
   }
   if (item.description) lines.push(`描述：${item.description}`);
@@ -221,6 +240,7 @@ function askPrompt(item: PluginItem): string {
   const parts: string[] = [`请帮我分析这个 OpenCode 插件：${item.name}`];
   if (item.spec && item.spec !== item.name) parts.push(`（声明：${item.spec}）`);
   parts.push(`，来源：${originLabel(item.origin)} · ${item.source === 'config' ? item.configFile ?? '' : '目录自动发现'}`);
+  if (item.id) parts.push(`，插件 ID：${item.id}`);
   if (item.path) parts.push(`，路径：${item.path}`);
   parts.push('。它做了什么？注册了哪些工具或钩子？');
   return parts.join('');
@@ -258,6 +278,12 @@ export function mountApp(host: AppHost, root: HTMLElement): void {
     error: null,
     selectedKey: null,
     preview: null,
+    adding: false,
+    addInput: '',
+    addScope: 'global',
+    addError: null,
+    addBusy: false,
+    toggleBusy: false,
   };
 
   const fs: FsBridge = {
@@ -265,18 +291,33 @@ export function mountApp(host: AppHost, root: HTMLElement): void {
     listDir: (path) => host.listDir(path),
     stat: (path) => host.stat(path),
   };
+  const fsWritable: WritableFs = {
+    ...fs,
+    writeFile: (path, content) => host.writeFile(path, content),
+  };
 
   let mounted = false;
   let lastDirectory: string | null | undefined = undefined;
   let scanGeneration = 0;
+  let addPreviewGeneration = 0;
+  const settleTimers: Array<ReturnType<typeof setTimeout>> = [];
 
+  let appEl!: HTMLElement;
+  let scrollEl!: HTMLElement;
   let subtitleEl!: HTMLElement;
   let footerEl!: HTMLElement;
   let refreshButton!: ButtonHandle;
   let tabs!: TabsHandle;
   let search!: SearchFieldHandle;
   let bannerSlot!: HTMLElement;
-  let contentSlot!: HTMLElement;
+  let dynamicSlot!: HTMLElement;
+  let addSlot!: HTMLElement;
+  let addInputField!: TextFieldHandle;
+  let addScopeTabs!: TabsHandle;
+  let addSpecEl!: HTMLElement;
+  let addFileEl!: HTMLElement;
+  let addInstallButton!: ButtonHandle;
+  const addDisposers: Array<() => void> = [];
   const disposers: Array<() => void> = [];
 
   const addDisposer = (dispose: () => void) => {
@@ -292,7 +333,26 @@ export function mountApp(host: AppHost, root: HTMLElement): void {
       }
     }
     bannerSlot.replaceChildren();
-    contentSlot.replaceChildren();
+    dynamicSlot.replaceChildren();
+  };
+
+  const safeToast = async (kind: 'info' | 'success' | 'error', message: string) => {
+    try {
+      await host.toast({ kind, message });
+    } catch {
+      // 忽略 toast 失败
+    }
+  };
+
+  const clearSettleTimers = () => {
+    while (settleTimers.length > 0) {
+      const timer = settleTimers.pop();
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  };
+
+  const scrollToTop = () => {
+    scrollEl?.scrollTo({ top: 0 });
   };
 
   const tabItems = (): TabsProps['items'] => [
@@ -316,8 +376,8 @@ export function mountApp(host: AppHost, root: HTMLElement): void {
     }
     if (mounted) tabs.update({ items: tabItems(), activeId: state.tab });
     footerEl.textContent = state.scannedAt
-      ? `只读视图 · 不会修改配置 · 最近读取 ${formatClock(state.scannedAt)}`
-      : '只读视图 · 不会修改 OpenCode 配置';
+      ? `开关与新增会写入 OpenCode 配置 · 最近读取 ${formatClock(state.scannedAt)}`
+      : '开关与新增会写入 OpenCode 配置文件';
   };
 
   const renderBanners = () => {
@@ -354,7 +414,7 @@ export function mountApp(host: AppHost, root: HTMLElement): void {
 
   const addEmpty = (props: Parameters<typeof mountEmpty>[1]) => {
     const slot = el('div', 'ocp-empty');
-    contentSlot.appendChild(slot);
+    dynamicSlot.appendChild(slot);
     addDisposer(mountEmpty(slot, props).dispose);
   };
 
@@ -385,9 +445,10 @@ export function mountApp(host: AppHost, root: HTMLElement): void {
   const openDetail = (key: string) => {
     const item = state.result?.items.find((entry) => entry.key === key);
     if (!item) return;
+    state.adding = false;
     state.selectedKey = key;
     state.preview = null;
-    contentSlot.scrollTop = 0;
+    scrollToTop();
     renderDynamic();
     if (item.previewable && item.entryPath) void loadPreview(item);
   };
@@ -395,25 +456,45 @@ export function mountApp(host: AppHost, root: HTMLElement): void {
   const closeDetail = () => {
     state.selectedKey = null;
     state.preview = null;
-    contentSlot.scrollTop = 0;
+    scrollToTop();
     renderDynamic();
   };
 
   const copyInfo = async (item: PluginItem) => {
     try {
       await host.writeClipboard(summaryText(item));
-      await host.toast({ kind: 'success', message: '已复制插件信息' });
+      await safeToast('success', '已复制插件信息');
     } catch (error) {
-      await host.toast({ kind: 'error', message: `复制失败：${describeError(error)}` });
+      await safeToast('error', `复制失败：${describeError(error)}`);
     }
   };
 
   const askInChat = async (item: PluginItem) => {
     try {
       await host.compose({ text: askPrompt(item) });
-      await host.toast({ kind: 'success', message: '已填入对话框，可直接发送' });
+      await safeToast('success', '已填入对话框，可直接发送');
     } catch (error) {
-      await host.toast({ kind: 'error', message: `无法写入对话框：${describeError(error)}` });
+      await safeToast('error', `无法写入对话框：${describeError(error)}`);
+    }
+  };
+
+  const toggleItem = async (item: PluginItem) => {
+    if (state.toggleBusy) return;
+    const wantEnabled = !item.enabled;
+    state.toggleBusy = true;
+    renderDynamic();
+    try {
+      const result = await setPluginEnabled(fsWritable, item, wantEnabled, {
+        hasProject: Boolean(state.directory),
+      });
+      state.toggleBusy = false;
+      const verb = result.enabled ? '已启用' : '已禁用';
+      await safeToast('success', `${verb} ${item.name}`);
+      await rescan(true);
+    } catch (error) {
+      state.toggleBusy = false;
+      renderDynamic();
+      await safeToast('error', describeError(error));
     }
   };
 
@@ -437,14 +518,24 @@ export function mountApp(host: AppHost, root: HTMLElement): void {
 
     if (item.spec && item.spec !== item.name) rows.push({ label: '声明', value: item.spec, mono: true });
     if (item.packageName && item.packageName !== item.name) rows.push({ label: '包名', value: item.packageName, mono: true });
+    if (item.id) rows.push({ label: '插件 ID', value: item.id, mono: true });
+    else if (item.idChecked) rows.push({ label: '插件 ID', value: '未声明（入口源码里没有 id 字段）' });
+    else if (item.idGuess) rows.push({ label: '插件 ID', value: `${item.idGuess}（推断，未从源码确认）` });
     if (item.path) rows.push({ label: '路径', value: item.path, mono: true });
     if (item.entryHint) rows.push({ label: '入口', value: item.entryHint, mono: true });
     if (item.version) {
       let value = `v${item.version}`;
-      if (item.kind === 'npm') {
-        value += item.cached ? '（已缓存在本机）' : '（未在缓存中找到，OpenCode 启动时安装）';
+      if (item.kind === 'npm' || item.kind === 'git') {
+        value += item.cached ? '（已下载到本机缓存）' : '（仅声明，尚未下载安装）';
       }
       rows.push({ label: '版本', value });
+    }
+    if (item.kind === 'npm' || item.kind === 'git') {
+      if (item.cached) {
+        rows.push({ label: '安装', value: `已缓存${item.cacheKey ? ` · ${item.cacheKey}` : ''}` });
+      } else {
+        rows.push({ label: '安装', value: '未在 ~/.cache/opencode/npm 中找到；OpenCode 启动或配置重载时会自动下载安装' });
+      }
     }
     if (item.description) rows.push({ label: '描述', value: item.description, block: true });
     const status = item.enabled
@@ -466,21 +557,19 @@ export function mountApp(host: AppHost, root: HTMLElement): void {
       rows.push({ label: '选项', value: text, mono: true, block: true });
     }
     if (item.kind === 'npm' && !item.cached && item.version && !isExactNpmVersion(item.version)) {
-      rows.push({ label: '提示', value: `声明的版本范围是 ${item.version}；本机缓存中没有读到已安装版本。`, block: true });
+      rows.push({ label: '提示', value: `声明的版本范围是 ${item.version}；本机缓存中还没有读到已安装版本。`, block: true });
     }
     return rows;
   };
 
   const renderDetail = (item: PluginItem) => {
     const wrap = el('div', 'ocp-detail');
-    contentSlot.appendChild(wrap);
+    dynamicSlot.appendChild(wrap);
 
     const topRow = el('div', 'ocp-detail-top');
     const backSlot = el('div');
     topRow.appendChild(backSlot);
-    addDisposer(
-      mountButton(backSlot, { label: '返回列表', variant: 'ghost', size: 'sm', onClick: closeDetail }).dispose,
-    );
+    addDisposer(mountButton(backSlot, { label: '返回列表', variant: 'ghost', size: 'sm', onClick: closeDetail }).dispose);
     const badges = el('div', 'ocp-badges');
     badges.appendChild(makePill(KIND_LABEL[item.kind], 'neutral'));
     badges.appendChild(makePill(originLabel(item.origin), 'neutral'));
@@ -499,11 +588,9 @@ export function mountApp(host: AppHost, root: HTMLElement): void {
       kv.appendChild(el('dt', undefined, row.label));
       const dd = el('dd', row.block ? 'ocp-kv-block' : undefined);
       if (row.block && row.mono) {
-        const pre = el('pre', 'ocp-pre ocp-pre-inline', row.value);
-        dd.appendChild(pre);
+        dd.appendChild(el('pre', 'ocp-pre ocp-pre-inline', row.value));
       } else {
-        const span = el('span', row.mono ? 'ocp-mono' : undefined, row.value);
-        dd.appendChild(span);
+        dd.appendChild(el('span', row.mono ? 'ocp-mono' : undefined, row.value));
       }
       kv.appendChild(dd);
     }
@@ -511,12 +598,27 @@ export function mountApp(host: AppHost, root: HTMLElement): void {
     wrap.appendChild(card);
 
     const actions = el('div', 'ocp-actions');
+    const targetId = item.kind === 'control' ? undefined : ruleIdsForItem(item)[0];
+    if (item.kind !== 'control') {
+      const toggleSlot = el('div');
+      actions.appendChild(toggleSlot);
+      addDisposer(
+        mountButton(toggleSlot, {
+          label: item.enabled ? '禁用插件' : '启用插件',
+          variant: item.enabled ? 'outline' : 'default',
+          size: 'sm',
+          disabled: !targetId || state.toggleBusy,
+          loading: state.toggleBusy,
+          onClick: () => void toggleItem(item),
+        }).dispose,
+      );
+    }
     const copySlot = el('div');
     actions.appendChild(copySlot);
     addDisposer(
       mountButton(copySlot, {
         label: '复制信息',
-        variant: 'default',
+        variant: 'outline',
         size: 'sm',
         onClick: () => void copyInfo(item),
       }).dispose,
@@ -534,6 +636,17 @@ export function mountApp(host: AppHost, root: HTMLElement): void {
       );
     }
     wrap.appendChild(actions);
+    if (item.kind !== 'control' && !targetId) {
+      wrap.appendChild(
+        el(
+          'div',
+          'ocp-note',
+          item.idChecked
+            ? '插件入口没有声明 id，OpenCode 无法对它应用启用 / 禁用规则；可把插件文件移出 plugins/ 目录来停用。'
+            : '未能确定该插件的 ID，OpenCode 无法通过配置开关它；可把插件文件移出 plugins/ 目录来停用。',
+        ),
+      );
+    }
 
     if (item.kind !== 'control' && item.previewable && item.entryPath) {
       const sepSlot = el('div', 'ocp-sep');
@@ -571,6 +684,8 @@ export function mountApp(host: AppHost, root: HTMLElement): void {
     if (!query) return true;
     const haystack = [
       item.name,
+      item.id,
+      item.idGuess,
       item.spec,
       item.path,
       item.configFile,
@@ -608,23 +723,23 @@ export function mountApp(host: AppHost, root: HTMLElement): void {
       if (state.tab === 'global') {
         addEmpty({
           title: '没有全局插件',
-          body: '在 ~/.config/opencode/opencode.json 的 plugins 字段，或 ~/.config/opencode/plugins/ 目录中添加插件，然后点“刷新”。',
-          action: { label: '刷新', onClick: () => void rescan() },
+          body: '点右上角「新增」从 GitHub 或 npm 安装；也可以在 ~/.config/opencode/opencode.json 的 plugins 字段或 ~/.config/opencode/plugins/ 目录中添加插件。',
+          action: { label: '＋ 新增插件', onClick: openAddView },
         });
         return;
       }
       if (state.tab === 'project') {
         addEmpty({
           title: '当前项目没有插件',
-          body: '在项目根目录的 opencode.json(c) 的 plugins 字段，或 .opencode/plugins/ 目录中添加插件，然后点“刷新”。',
-          action: { label: '刷新', onClick: () => void rescan() },
+          body: '点右上角「新增」并选择「当前项目」安装；也可以在项目根目录的 opencode.json(c) 或 .opencode/plugins/ 中添加。',
+          action: { label: '＋ 新增插件', onClick: openAddView },
         });
         return;
       }
       addEmpty({
         title: '还没有发现 OpenCode 插件',
-        body: '全局：~/.config/opencode/plugins/ 或 opencode.json 的 plugins 字段；项目：项目根目录的 .opencode/plugins/。添加后点“刷新”。',
-        action: { label: '刷新', onClick: () => void rescan() },
+        body: '点「新增插件」输入 GitHub 仓库地址或 npm 包名即可安装；也可以手动编辑 opencode.json 的 plugins 字段。',
+        action: { label: '＋ 新增插件', onClick: openAddView },
       });
       return;
     }
@@ -635,7 +750,7 @@ export function mountApp(host: AppHost, root: HTMLElement): void {
       if (group.length === 0) continue;
       const label = origin === 'global' ? '全局 · ~/.config/opencode' : `当前项目 · ${projectName(state.directory)}`;
       const section = el('section', 'ocp-section');
-      contentSlot.appendChild(section);
+      dynamicSlot.appendChild(section);
       const sepSlot = el('div', 'ocp-sep');
       section.appendChild(sepSlot);
       addDisposer(mountSeparator(sepSlot, { label }).dispose);
@@ -651,13 +766,135 @@ export function mountApp(host: AppHost, root: HTMLElement): void {
     }
   };
 
+  // -------------------------------------------------------------------------
+  // 新增插件表单
+  // -------------------------------------------------------------------------
+
+  const syncAddForm = () => {
+    if (!mounted) return;
+    if (!state.directory && state.addScope === 'project') state.addScope = 'global';
+    const scopeItems: TabsProps['items'] = state.directory
+      ? [
+          { id: 'global', label: '全局' },
+          { id: 'project', label: '当前项目' },
+        ]
+      : [{ id: 'global', label: '全局' }];
+    addScopeTabs.update({ items: scopeItems, activeId: state.addScope });
+
+    const parsed = parseAddInput(state.addInput);
+    const valid = !('error' in parsed);
+    const inlineError = valid || !state.addInput.trim() ? undefined : parsed.error;
+    addInputField.update({
+      value: state.addInput,
+      error: state.addError ?? inlineError,
+      helper:
+        state.addError || inlineError
+          ? undefined
+          : '支持 https://github.com/owner/repo、含 /tree/<分支>/<子目录> 的链接、owner/repo、github: 规格或 npm 包名',
+      disabled: state.addBusy,
+    });
+    addSpecEl.textContent = valid ? parsed.spec : '—';
+
+    const generation = ++addPreviewGeneration;
+    addFileEl.textContent = '…';
+    void resolveAddTarget(fs, state.addScope)
+      .then((target) => {
+        if (generation !== addPreviewGeneration || !state.adding) return;
+        addFileEl.textContent = `${target.path}${target.exists ? '' : '（将新建）'}`;
+      })
+      .catch(() => {
+        if (generation !== addPreviewGeneration) return;
+        addFileEl.textContent = state.addScope === 'global' ? '~/.config/opencode/opencode.json' : '.opencode/opencode.json';
+      });
+
+    const scopeInvalid = state.addScope === 'project' && !state.directory;
+    addInstallButton.update({
+      label: state.addBusy ? '写入中…' : '安装',
+      loading: state.addBusy,
+      disabled: !valid || state.addBusy || scopeInvalid,
+    });
+  };
+
+  const openAddView = () => {
+    if (state.addBusy) return;
+    state.adding = true;
+    state.selectedKey = null;
+    state.preview = null;
+    state.addInput = '';
+    state.addScope = 'global';
+    state.addError = null;
+    addInputField.update({ value: '' });
+    scrollToTop();
+    renderDynamic();
+  };
+
+  const closeAddView = () => {
+    if (state.addBusy) return;
+    state.adding = false;
+    state.addError = null;
+    renderDynamic();
+    scrollToTop();
+  };
+
+  const submitAdd = async () => {
+    if (state.addBusy) return;
+    const parsed = parseAddInput(state.addInput);
+    if ('error' in parsed) {
+      state.addError = parsed.error;
+      syncAddForm();
+      return;
+    }
+    state.addBusy = true;
+    state.addError = null;
+    syncAddForm();
+    try {
+      const result = await addPluginSpec(fsWritable, state.addInput, state.addScope, Boolean(state.directory));
+      state.addBusy = false;
+      state.adding = false;
+      state.addInput = '';
+      state.addScope = 'global';
+      state.addError = null;
+      addInputField.update({ value: '' });
+      await safeToast('success', `已写入 ${result.file}，OpenCode 会自动从 GitHub / npm 下载并安装`);
+      await rescan();
+      scheduleSettleRescans();
+    } catch (error) {
+      state.addBusy = false;
+      state.addError = describeError(error);
+      syncAddForm();
+      await safeToast('error', state.addError);
+    }
+  };
+
+  const scheduleSettleRescans = () => {
+    clearSettleTimers();
+    // 写入配置后 OpenCode 会重载并在后台下载安装；隔几秒自动复查，等缓存出现
+    for (const delay of [2500, 5000, 10000]) {
+      settleTimers.push(
+        setTimeout(() => {
+          if (!state.addBusy) void rescan(true);
+        }, delay),
+      );
+    }
+  };
+
   const renderDynamic = () => {
     resetDynamic();
     renderBanners();
+    appEl.classList.toggle('is-adding', state.adding);
+
+    if (state.adding) {
+      dynamicSlot.hidden = true;
+      addSlot.hidden = false;
+      syncAddForm();
+      return;
+    }
+    dynamicSlot.hidden = false;
+    addSlot.hidden = true;
 
     if (state.loading && !state.result) {
       const slot = el('div', 'ocp-loading');
-      contentSlot.appendChild(slot);
+      dynamicSlot.appendChild(slot);
       addDisposer(mountSpinner(slot, { label: '正在读取 OpenCode 插件…' }).dispose);
       return;
     }
@@ -682,13 +919,14 @@ export function mountApp(host: AppHost, root: HTMLElement): void {
     renderList(state.result);
   };
 
-  const rescan = async () => {
+  const rescan = async (silent = false) => {
     const generation = ++scanGeneration;
+    if (!silent) clearSettleTimers();
     state.loading = true;
     state.error = null;
-    refreshButton.update({ loading: true });
+    if (!silent) refreshButton.update({ loading: true });
     updateChrome();
-    renderDynamic();
+    if (!silent || !state.result) renderDynamic();
 
     try {
       const result = await discoverPlugins(fs, { hasProject: Boolean(state.directory) });
@@ -706,7 +944,7 @@ export function mountApp(host: AppHost, root: HTMLElement): void {
       state.error = describeError(error);
       state.scannedAt = Date.now();
     }
-    refreshButton.update({ loading: false });
+    if (!silent) refreshButton.update({ loading: false });
     updateChrome();
     renderDynamic();
   };
@@ -717,22 +955,118 @@ export function mountApp(host: AppHost, root: HTMLElement): void {
     renderDynamic();
   };
 
+  const mountAddForm = () => {
+    addSlot = el('section', 'ocp-add');
+    addSlot.hidden = true;
+    scrollEl.appendChild(addSlot);
+
+    const head = el('div', 'ocp-add-head');
+    head.appendChild(el('h2', 'ocp-add-title', '新增 OpenCode 插件'));
+    head.appendChild(
+      el('p', 'ocp-add-sub', '输入 GitHub 仓库地址或 npm 包名，写入配置后由 OpenCode 自动下载并加载。'),
+    );
+    addSlot.appendChild(head);
+
+    const fieldSlot = el('div', 'ocp-add-field');
+    addSlot.appendChild(fieldSlot);
+    addInputField = mountTextField(fieldSlot, {
+      label: 'GitHub 地址或 npm 包名',
+      value: '',
+      placeholder: 'https://github.com/owner/repo',
+      helper: '支持 https://github.com/owner/repo、含 /tree/<分支>/<子目录> 的链接、owner/repo、github: 规格或 npm 包名',
+      onChange: (value) => {
+        state.addInput = value;
+        state.addError = null;
+        syncAddForm();
+      },
+    });
+    addDisposers.push(addInputField.dispose);
+
+    const scopeBlock = el('div', 'ocp-add-scope');
+    scopeBlock.appendChild(el('div', 'ocp-add-label', '安装范围'));
+    const scopeSlot = el('div');
+    scopeBlock.appendChild(scopeSlot);
+    addSlot.appendChild(scopeBlock);
+    addScopeTabs = mountTabs(scopeSlot, {
+      items: [{ id: 'global', label: '全局' }],
+      activeId: 'global',
+      onChange: (id) => {
+        if (id !== 'global' && id !== 'project') return;
+        state.addScope = id;
+        state.addError = null;
+        syncAddForm();
+      },
+    });
+    addDisposers.push(addScopeTabs.dispose);
+
+    const preview = el('section', 'ocp-card ocp-add-preview');
+    preview.appendChild(el('div', 'ocp-add-preview-title', '将写入'));
+    const kv = el('dl', 'ocp-kv');
+    kv.appendChild(el('dt', undefined, '规格'));
+    const specDd = el('dd');
+    addSpecEl = el('span', 'ocp-mono', '—');
+    specDd.appendChild(addSpecEl);
+    kv.appendChild(specDd);
+    kv.appendChild(el('dt', undefined, '文件'));
+    const fileDd = el('dd');
+    addFileEl = el('span', 'ocp-mono', '…');
+    fileDd.appendChild(addFileEl);
+    kv.appendChild(fileDd);
+    preview.appendChild(kv);
+    addSlot.appendChild(preview);
+
+    const actions = el('div', 'ocp-actions');
+    const cancelSlot = el('div');
+    actions.appendChild(cancelSlot);
+    addDisposers.push(
+      mountButton(cancelSlot, { label: '取消', variant: 'ghost', size: 'sm', onClick: closeAddView }).dispose,
+    );
+    const installSlot = el('div');
+    actions.appendChild(installSlot);
+    addInstallButton = mountButton(installSlot, {
+      label: '安装',
+      variant: 'default',
+      size: 'sm',
+      disabled: true,
+      onClick: () => void submitAdd(),
+    });
+    addDisposers.push(addInstallButton.dispose);
+    addSlot.appendChild(actions);
+
+    addSlot.appendChild(
+      el(
+        'div',
+        'ocp-note',
+        '说明：本扩展只把插件规格写入配置文件（不会执行下载命令）。OpenCode 会在几秒内重载配置并自动从 GitHub / npm 下载安装到 ~/.cache/opencode/npm；安装完成后点“刷新”即可看到版本与描述。',
+      ),
+    );
+  };
+
   const mountShell = () => {
-    const app = el('div', 'ocp-app');
-    root.appendChild(app);
+    appEl = el('div', 'ocp-app');
+    root.appendChild(appEl);
 
     const top = el('header', 'ocp-top');
-    app.appendChild(top);
+    appEl.appendChild(top);
 
     const titleRow = el('div', 'ocp-titlebar');
     const heading = el('div', 'ocp-heading');
     heading.appendChild(el('h1', 'ocp-title', 'OpenCode 插件'));
     subtitleEl = el('div', 'ocp-sub', '读取 opencode.json(c) 与 plugins 目录');
     heading.appendChild(subtitleEl);
-    const refreshSlot = el('div', 'ocp-refresh');
-    titleRow.append(heading, refreshSlot);
+    const headButtons = el('div', 'ocp-headbtns');
+    const addBtnSlot = el('div');
+    const refreshSlot = el('div');
+    headButtons.append(addBtnSlot, refreshSlot);
+    titleRow.append(heading, headButtons);
     top.appendChild(titleRow);
 
+    mountButton(addBtnSlot, {
+      label: '＋ 新增',
+      variant: 'default',
+      size: 'sm',
+      onClick: openAddView,
+    });
     refreshButton = mountButton(refreshSlot, {
       label: '刷新',
       variant: 'secondary',
@@ -757,7 +1091,7 @@ export function mountApp(host: AppHost, root: HTMLElement): void {
     top.appendChild(searchSlot);
     search = mountSearchField(searchSlot, {
       value: state.query,
-      placeholder: '搜索插件名、路径或来源',
+      placeholder: '搜索插件名、ID、路径或来源',
       label: '搜索插件',
       onChange: (value) => {
         state.query = value;
@@ -767,16 +1101,19 @@ export function mountApp(host: AppHost, root: HTMLElement): void {
     });
 
     bannerSlot = el('div', 'ocp-banners');
-    app.appendChild(bannerSlot);
+    appEl.appendChild(bannerSlot);
 
-    contentSlot = el('main', 'ocp-scroll');
-    contentSlot.tabIndex = -1;
-    app.appendChild(contentSlot);
+    scrollEl = el('main', 'ocp-scroll');
+    scrollEl.tabIndex = -1;
+    appEl.appendChild(scrollEl);
+    dynamicSlot = el('div', 'ocp-dynamic');
+    scrollEl.appendChild(dynamicSlot);
+    mountAddForm();
 
     const footer = el('footer', 'ocp-footer');
-    footerEl = el('span', 'ocp-footer-text', '只读视图 · 不会修改 OpenCode 配置');
+    footerEl = el('span', 'ocp-footer-text', '开关与新增会写入 OpenCode 配置文件');
     footer.appendChild(footerEl);
-    app.appendChild(footer);
+    appEl.appendChild(footer);
   };
 
   host.onReady((ctx) => {
@@ -794,6 +1131,7 @@ export function mountApp(host: AppHost, root: HTMLElement): void {
       state.directory = directory;
       state.selectedKey = null;
       state.preview = null;
+      if (!directory && state.adding && state.addScope === 'project') state.addScope = 'global';
       void rescan();
     } else if (!state.result && !state.loading) {
       void rescan();
